@@ -2,3 +2,9 @@
 0002-northd-Use-the-same-UUID-for-SB-representation-of-DN.patch
 0003-pinctrl-Use-ovs_mutex_trylock-in-the-pinctrl-thread.patch
 0004-ovn-controller-dns-cache-Improve-dns-caching-using-c.patch
+0005-northd-Reset-tunnel_port-and-has_unknown-during-ovn_.patch
+0006-pinctrl-Fix-wrong-value-in-timer_wait_until.patch
+0007-pinctrl-Process-packets-even-when-the-lock-is-taken.patch
+0008-northd-Skip-DNS-lookup-for-packets-entering-through-.patch
+0009-northd-Omit-alert-for-the-SB-DNS-table.patch
+0010-pinctrl-Fix-ip_mcast_sync-waking-up-pinctrl-thread-t.patch

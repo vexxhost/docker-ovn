@@ -1,0 +1,42 @@
+From 7d25996ad56ba7034354c81a09363b40cb5c4e1f Mon Sep 17 00:00:00 2001
+From: Mohammed Naser <mnaser@vexxhost.com>
+Date: Thu, 8 Oct 2026 15:00:51 +0200
+Subject: [PATCH 05/10] northd: Reset tunnel_port and has_unknown during
+ ovn_port cleanup.
+
+Make sure the tunnel_port and has_unknown is reset during cleanup
+otherwise we might end up with stale data during I-P processing.
+
+Fixes: a623606052ea ("northd: Refactor lflow management into a separate module.")
+Fixes: b337750e45be ("northd: Incremental processing of VIF changes in 'northd' node.")
+Acked-by: Mark Michelson <mmichels@redhat.com>
+Signed-off-by: Ales Musil <amusil@redhat.com>
+(cherry picked from commit ed0bb7780cf2f164b1a64bf21a9f86eb99850c16)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+---
+ northd/northd.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/northd/northd.c b/northd/northd.c
+index 234137abe..618e6b1f4 100644
+--- a/northd/northd.c
++++ b/northd/northd.c
+@@ -1222,6 +1222,7 @@ ovn_port_cleanup(struct ovn_port *port)
+     if (port->tunnel_key) {
+         ovs_assert(port->od);
+         ovn_free_tnlid(&port->od->port_tnlids, port->tunnel_key);
++        port->tunnel_key = 0;
+     }
+     for (int i = 0; i < port->n_lsp_addrs; i++) {
+         destroy_lport_addresses(&port->lsp_addrs[i]);
+@@ -1229,6 +1230,7 @@ ovn_port_cleanup(struct ovn_port *port)
+     free(port->lsp_addrs);
+     port->n_lsp_addrs = 0;
+     port->lsp_addrs = NULL;
++    port->has_unknown = false;
+ 
+     if (port->peer) {
+         port->peer->peer = NULL;
+-- 
+2.43.0
+

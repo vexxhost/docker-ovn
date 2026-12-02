@@ -1,0 +1,32 @@
+From 15c4948d622e1b3b36c67199c35715a8fe06f46c Mon Sep 17 00:00:00 2001
+From: Mohammed Naser <mnaser@vexxhost.com>
+Date: Tue, 2 Dec 2025 04:42:30 -0500
+Subject: [PATCH 06/10] pinctrl: Fix wrong value in timer_wait_until().
+
+timer_wait_until() expect a timestamp.
+
+Fixes: d71c45199341 ("pinctrl: Use ovs_mutex_trylock() in the pinctrl thread.")
+Signed-off-by: Xavier Simonart <xsimonar@redhat.com>
+Signed-off-by: Ales Musil <amusil@redhat.com>
+(cherry picked from commit be0e34da50b7cac7082983264a2f7f368f466e26)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+---
+ controller/pinctrl.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/controller/pinctrl.c b/controller/pinctrl.c
+index 4c4a8164a..ab10109c5 100644
+--- a/controller/pinctrl.c
++++ b/controller/pinctrl.c
+@@ -3497,7 +3497,7 @@ pinctrl_handler(void *arg_)
+         if (lock_failed) {
+             /* Wait for 5 msecs before waking to avoid degrading the
+              * lock to a spinlock. */
+-            poll_timer_wait_until(5);
++            poll_timer_wait(5);
+         } else {
+             rconn_run_wait(swconn);
+             rconn_recv_wait(swconn);
+-- 
+2.43.0
+

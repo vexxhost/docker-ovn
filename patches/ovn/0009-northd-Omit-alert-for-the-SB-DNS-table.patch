@@ -1,0 +1,48 @@
+From b4cdc2666804b2ca29ee3b34fc07d542aff7fa99 Mon Sep 17 00:00:00 2001
+From: Mohammed Naser <mnaser@vexxhost.com>
+Date: Fri, 28 Aug 2026 10:21:13 -0700
+Subject: [PATCH 09/10] northd: Omit alert for the SB DNS table.
+
+ovn-northd is the only writer of the Southbound DNS table:
+sync_dns_entries() rewrites the records and datapaths columns from the
+Northbound contents on every recompute.  The write-back of ovn-northd's
+own transaction therefore alerts the IDL for no reason, and because
+en_sb_dns has no change handler registered, every such alert forces a
+full recompute of the en_northd node.
+
+Disable IDL alerting for all SB DNS columns, as we already do for the
+other tables ovn-northd owns.  The rows stay replicated, so
+sync_dns_entries() can still read them; only the change notification is
+suppressed.
+
+Add a test that writes to the SB DNS table directly and checks that the
+northd engine node neither recomputes nor computes, and that a
+subsequent recompute restores the records column from the Northbound
+contents.
+
+Signed-off-by: Lana Honcharuk <svitlana.s.honcharuk@gmail.com>
+Assisted-by: Claude Opus 4.6
+Signed-off-by: Ales Musil <amusil@redhat.com>
+(cherry picked from commit 8697494042e79784f206ebd028e3023f9c84fcc9)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+---
+ northd/ovn-northd.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/northd/ovn-northd.c b/northd/ovn-northd.c
+index 9159657da..8e8f9b17b 100644
+--- a/northd/ovn-northd.c
++++ b/northd/ovn-northd.c
+@@ -908,6 +908,9 @@ main(int argc, char *argv[])
+         ovsdb_idl_omit_alert(ovnsb_idl_loop.idl,
+                              &sbrec_static_mac_binding_columns[i]);
+     }
++    for (size_t i = 0; i < SBREC_DNS_N_COLUMNS; i++) {
++        ovsdb_idl_omit_alert(ovnsb_idl_loop.idl, &sbrec_dns_columns[i]);
++    }
+ 
+     unixctl_command_register("sb-connection-status", "", 0, 0,
+                              ovn_conn_show, ovnsb_idl_loop.idl);
+-- 
+2.43.0
+
