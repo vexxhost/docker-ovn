@@ -8,3 +8,4 @@
 0008-northd-Skip-DNS-lookup-for-packets-entering-through-.patch
 0009-northd-Omit-alert-for-the-SB-DNS-table.patch
 0010-pinctrl-Fix-ip_mcast_sync-waking-up-pinctrl-thread-t.patch
+0011-northd-Skip-DNS-lookup-for-localnet-port-ingress.patch
