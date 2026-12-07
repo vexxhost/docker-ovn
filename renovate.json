@@ -15,7 +15,7 @@
       ],
       "datasourceTemplate": "git-refs",
       "depNameTemplate": "ovn-org/ovn",
-      "currentValueTemplate": "branch-24.03",
+      "currentValueTemplate": "branch-26.03",
       "packageNameTemplate": "https://github.com/ovn-org/ovn"
     }
   ],
