@@ -1,0 +1,602 @@
+From 0256ce28cabb2883ddedf46beb4b0eb5d6801c05 Mon Sep 17 00:00:00 2001
+From: Mohammed Naser <mnaser@vexxhost.com>
+Date: Mon, 7 Dec 2026 17:33:06 +0000
+Subject: [PATCH] northd: Skip DNS lookup for localnet port ingress.
+
+Commit b7c02c6f202b ("northd: Skip DNS lookup for packets entering
+through router ports.") added priority-200 flows in ls_in_dns_lookup
+to bypass dns_lookup() for packets entering through router ports, but
+packets entering through localnet ports still hit the priority-100
+"udp.dst == 53" flow and are punted to ovn-controller.
+
+On bridged provider networks (VLAN/flat) with DNS records configured,
+this causes redundant pinctrl punting on destination chassis (forcing
+inbound UDP/53 traffic to DNS resolvers through ovn-controller pinctrl
+and ovs-vswitchd's main thread via controller(pause)/OFPT_RESUME) and
+exposes OVN's native DNS records to unsolicited queries arriving over
+shared provider networks before egress (to-lport) ACLs are evaluated.
+
+Extend the priority-200 ls_in_dns_lookup skip to localnet ports as
+well.  To preserve OVN native DNS resolution for type="external" ports
+whose traffic enters via localnet (mirroring DHCP handling in
+build_lswitch_dhcp_options_and_response()), add priority-250 flows for
+enabled external ports with an ha_chassis_group matching:
+
+    inport == <localnet> && eth.src == <mac> &&
+    is_chassis_resident(<ext_port>) && udp.dst == 53
+
+with the dns_lookup() action and COPP_DNS meter.  Scoping these flows
+with is_chassis_resident() also ensures only the active HA chassis
+answers external-port DNS queries, avoiding duplicate replies on the
+physical network.
+
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+---
+ northd/northd.c         |  72 +++++++++++---
+ northd/ovn-northd.8.xml |  25 +++++
+ tests/ovn-northd.at     | 207 ++++++++++++++++++++++++++++++++++++++++
+ tests/ovn.at            | 202 +++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 493 insertions(+), 13 deletions(-)
+
+diff --git a/northd/northd.c b/northd/northd.c
+index f4b048c79..5fdb0e765 100644
+--- a/northd/northd.c
++++ b/northd/northd.c
+@@ -9665,23 +9665,69 @@ build_lswitch_dns_lookup_and_response(struct ovn_datapath *od,
+                   dns_match, dns_action, lflow_ref);
+ }
+ 
+-/* Table 22: DNS lookup, priority 200 flow that skips the lookup for the
+- * packets entering the logical switch through a router port, so that
+- * unsolicited DNS traffic coming from the routed side never reaches
+- * ovn-controller, and is subject to the ACLs like any other UDP traffic. */
++/* Logical switch ingress table DNS lookup:
++ *  - Priority 200 flows skip the lookup for packets entering the logical
++ *    switch through a router or localnet port, so that unsolicited DNS
++ *    traffic coming from outside the switch (or already processed on the
++ *    originating chassis of a bridged provider network) never reaches
++ *    ovn-controller, and is subject to egress (to-lport) ACLs like any
++ *    other UDP traffic.
++ *  - Priority 250 flows preserve native DNS resolution for enabled external
++ *    ports whose traffic enters through a localnet port, scoped to the
++ *    chassis where the external port is resident. */
+ static void
+-build_lswitch_dns_lookup_skip_router_port(struct ovn_port *op,
+-                                          struct lflow_table *lflows,
+-                                          struct ds *match)
++build_lswitch_dns_lookup_op(struct ovn_port *op,
++                            struct lflow_table *lflows,
++                            const struct shash *meter_groups,
++                            struct ds *match)
+ {
+     ovs_assert(op->nbsp);
+-    if (!lsp_is_router(op->nbsp) || !ls_has_dns_records(op->od->nbs)) {
++    if (!op->nbsp->type[0] || !ls_has_dns_records(op->od->nbs)) {
+         return;
+     }
+-    ds_clear(match);
+-    ds_put_format(match, "inport == %s", op->json_key);
+-    ovn_lflow_add(lflows, op->od, S_SWITCH_IN_DNS_LOOKUP, 200,
+-                  ds_cstr(match), "next;", op->lflow_ref);
++
++    if (lsp_is_router(op->nbsp) || lsp_is_localnet(op->nbsp)) {
++        ds_clear(match);
++        ds_put_format(match, "inport == %s", op->json_key);
++        if (lsp_is_localnet(op->nbsp)) {
++            ovn_lflow_add_with_lport_and_hint(
++                lflows, op->od, S_SWITCH_IN_DNS_LOOKUP, 200,
++                ds_cstr(match), "next;", op->key,
++                &op->nbsp->header_, op->lflow_ref);
++        } else {
++            ovn_lflow_add_with_hint(
++                lflows, op->od, S_SWITCH_IN_DNS_LOOKUP, 200,
++                ds_cstr(match), "next;",
++                &op->nbsp->header_, op->lflow_ref);
++        }
++        return;
++    }
++
++    if (lsp_is_external(op->nbsp)) {
++        if (!lsp_is_enabled(op->nbsp) || !op->od->n_localnet_ports ||
++            !op->nbsp->ha_chassis_group) {
++            return;
++        }
++
++        const char *ctrl_meter = copp_meter_get(COPP_DNS, op->od->nbs->copp,
++                                                meter_groups);
++        for (size_t i = 0; i < op->n_lsp_addrs; i++) {
++            for (size_t j = 0; j < op->od->n_localnet_ports; j++) {
++                struct ovn_port *lp = op->od->localnet_ports[j];
++                ds_clear(match);
++                ds_put_format(match,
++                              "inport == %s && eth.src == %s && "
++                              "is_chassis_resident(%s) && udp.dst == 53",
++                              lp->json_key, op->lsp_addrs[i].ea_s,
++                              op->json_key);
++                ovn_lflow_add_with_hint__(
++                    lflows, op->od, S_SWITCH_IN_DNS_LOOKUP, 250,
++                    ds_cstr(match),
++                    REGBIT_DNS_LOOKUP_RESULT" = dns_lookup(); next;",
++                    lp->key, ctrl_meter, &op->nbsp->header_, op->lflow_ref);
++            }
++        }
++    }
+ }
+ 
+ /* Table 24: External port. Drop ARP request for router ips from
+@@ -16538,7 +16584,7 @@ build_lswitch_and_lrouter_iterate_by_lsp(struct ovn_port *op,
+     build_lswitch_arp_nd_responder_known_ips(op, lflows, ls_ports,
+                                              meter_groups, actions, match);
+     build_lswitch_dhcp_options_and_response(op, lflows, meter_groups);
+-    build_lswitch_dns_lookup_skip_router_port(op, lflows, match);
++    build_lswitch_dns_lookup_op(op, lflows, meter_groups, match);
+     build_lswitch_external_port(op, lflows);
+     build_lswitch_icmp_packet_toobig_admin_flows(op, lflows, match, actions);
+     build_lswitch_ip_unicast_lookup(op, lflows, actions,
+diff --git a/northd/ovn-northd.8.xml b/northd/ovn-northd.8.xml
+index 20da1f621..a735ffaa9 100644
+--- a/northd/ovn-northd.8.xml
++++ b/northd/ovn-northd.8.xml
+@@ -1853,6 +1853,31 @@ output;
+     </p>
+ 
+     <ul>
++      <li>
++        <p>
++          For each enabled logical switch port <var>E</var> of type
++          <code>external</code> with an associated
++          <code>ha_chassis_group</code> on a logical switch that is configured
++          with DNS records and has one or more <code>localnet</code> ports
++          <var>L</var>, a priority-250 logical flow for each configured MAC
++          address <var>M</var> of <var>E</var> matching <code>inport ==
++          <var>L</var> &amp;&amp; eth.src == <var>M</var> &amp;&amp;
++          is_chassis_resident(<var>E</var>) &amp;&amp; udp.dst == 53</code>
++          which applies the action <code>dns_lookup</code> and advances the
++          packet to the next table.
++        </p>
++      </li>
++
++      <li>
++        <p>
++          For each logical switch port <var>P</var> of type <code>router</code>
++          or <code>localnet</code> of a logical switch that is configured with
++          DNS records, a priority-200 logical flow which matches packets with
++          <code>inport</code> == <var>P</var> and advances them to the next
++          table without any DNS lookup.
++        </p>
++      </li>
++
+       <li>
+         <p>
+           A priority-100 logical flow for each logical switch datapath
+diff --git a/tests/ovn-northd.at b/tests/ovn-northd.at
+index 200643865..954283452 100644
+--- a/tests/ovn-northd.at
++++ b/tests/ovn-northd.at
+@@ -13726,3 +13726,210 @@ check grep -q 'The ECMP route "192.168.10.0/24" contains "discard" route, the wh
+ OVN_CLEANUP_NORTHD
+ AT_CLEANUP
+ ])
++
++OVN_FOR_EACH_NORTHD_NO_HV([
++AT_SETUP([DNS lookup skipped for packets entering through localnet ports])
++ovn_start
++
++check ovn-nbctl ls-add sw0
++check ovn-nbctl lsp-add sw0 sw0-vm1
++check ovn-nbctl lsp-set-addresses sw0-vm1 "00:00:00:00:00:11 10.0.0.11"
++check ovn-nbctl lsp-add sw0 sw0-ln0
++check ovn-nbctl lsp-set-type sw0-ln0 localnet
++check ovn-nbctl lsp-set-addresses sw0-ln0 unknown
++check ovn-nbctl lsp-set-options sw0-ln0 network_name=phys
++
++dns_uuid=$(ovn-nbctl create DNS records={})
++check ovn-nbctl set DNS $dns_uuid records:vm1.ovn.org="10.0.0.11"
++
++dns_lookup_flows() {
++    ovn-sbctl dump-flows sw0 | grep -w "ls_in_dns_lookup" | ovn_strip_lflows | sort
++}
++
++# Without DNS records, there is no lookup or skip flow.
++check ovn-nbctl --wait=sb sync
++AT_CHECK([dns_lookup_flows], [0], [dnl
++  table=??(ls_in_dns_lookup   ), priority=0    , match=(1), action=(next;)
++])
++
++# With DNS records, packets entering through the localnet port skip the lookup.
++check ovn-nbctl set Logical_Switch sw0 dns_records="$dns_uuid"
++check ovn-nbctl --wait=sb sync
++AT_CHECK([dns_lookup_flows], [0], [dnl
++  table=??(ls_in_dns_lookup   ), priority=0    , match=(1), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=100  , match=(udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++  table=??(ls_in_dns_lookup   ), priority=200  , match=(inport == "sw0-ln0"), action=(next;)
++])
++CHECK_NO_CHANGE_AFTER_RECOMPUTE
++
++# An external port without an ha_chassis_group does not get a priority-250 flow.
++check ovn-nbctl lsp-add sw0 sw0-ext1
++check ovn-nbctl lsp-set-type sw0-ext1 external
++check ovn-nbctl lsp-set-addresses sw0-ext1 "00:00:00:00:00:21 10.0.0.21"
++check ovn-nbctl --wait=sb sync
++AT_CHECK([dns_lookup_flows], [0], [dnl
++  table=??(ls_in_dns_lookup   ), priority=0    , match=(1), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=100  , match=(udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++  table=??(ls_in_dns_lookup   ), priority=200  , match=(inport == "sw0-ln0"), action=(next;)
++])
++CHECK_NO_CHANGE_AFTER_RECOMPUTE
++
++# Attaching an ha_chassis_group adds a priority-250 lookup flow scoped to the
++# localnet port, the external port's MAC, and chassis residency.
++check ovn-nbctl ha-chassis-group-add hagrp1
++check ovn-nbctl ha-chassis-group-add-chassis hagrp1 hv1 30
++hagrp1_uuid=$(fetch_column nb:HA_Chassis_Group _uuid name=hagrp1)
++check ovn-nbctl set Logical_Switch_Port sw0-ext1 ha_chassis_group=$hagrp1_uuid
++check ovn-nbctl --wait=sb sync
++AT_CHECK([dns_lookup_flows], [0], [dnl
++  table=??(ls_in_dns_lookup   ), priority=0    , match=(1), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=100  , match=(udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++  table=??(ls_in_dns_lookup   ), priority=200  , match=(inport == "sw0-ln0"), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=250  , match=(inport == "sw0-ln0" && eth.src == 00:00:00:00:00:21 && is_chassis_resident("sw0-ext1") && udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++])
++CHECK_NO_CHANGE_AFTER_RECOMPUTE
++
++# A second localnet port gets its own priority-200 skip flow and priority-250
++# external port lookup flow, and loses both when removed.
++check ovn-nbctl lsp-add sw0 sw0-ln1
++check ovn-nbctl lsp-set-type sw0-ln1 localnet
++check ovn-nbctl lsp-set-addresses sw0-ln1 unknown
++check ovn-nbctl lsp-set-options sw0-ln1 network_name=phys2
++check ovn-nbctl --wait=sb sync
++AT_CHECK([dns_lookup_flows], [0], [dnl
++  table=??(ls_in_dns_lookup   ), priority=0    , match=(1), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=100  , match=(udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++  table=??(ls_in_dns_lookup   ), priority=200  , match=(inport == "sw0-ln0"), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=200  , match=(inport == "sw0-ln1"), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=250  , match=(inport == "sw0-ln0" && eth.src == 00:00:00:00:00:21 && is_chassis_resident("sw0-ext1") && udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++  table=??(ls_in_dns_lookup   ), priority=250  , match=(inport == "sw0-ln1" && eth.src == 00:00:00:00:00:21 && is_chassis_resident("sw0-ext1") && udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++])
++CHECK_NO_CHANGE_AFTER_RECOMPUTE
++
++check ovn-nbctl lsp-del sw0-ln1
++check ovn-nbctl --wait=sb sync
++AT_CHECK([dns_lookup_flows], [0], [dnl
++  table=??(ls_in_dns_lookup   ), priority=0    , match=(1), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=100  , match=(udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++  table=??(ls_in_dns_lookup   ), priority=200  , match=(inport == "sw0-ln0"), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=250  , match=(inport == "sw0-ln0" && eth.src == 00:00:00:00:00:21 && is_chassis_resident("sw0-ext1") && udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++])
++
++# Disabling the external port removes its priority-250 flow; re-enabling
++# restores it.
++check ovn-nbctl lsp-set-enabled sw0-ext1 disabled
++check ovn-nbctl --wait=sb sync
++AT_CHECK([dns_lookup_flows], [0], [dnl
++  table=??(ls_in_dns_lookup   ), priority=0    , match=(1), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=100  , match=(udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++  table=??(ls_in_dns_lookup   ), priority=200  , match=(inport == "sw0-ln0"), action=(next;)
++])
++check ovn-nbctl lsp-set-enabled sw0-ext1 enabled
++check ovn-nbctl --wait=sb sync
++AT_CHECK([dns_lookup_flows], [0], [dnl
++  table=??(ls_in_dns_lookup   ), priority=0    , match=(1), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=100  , match=(udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++  table=??(ls_in_dns_lookup   ), priority=200  , match=(inport == "sw0-ln0"), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=250  , match=(inport == "sw0-ln0" && eth.src == 00:00:00:00:00:21 && is_chassis_resident("sw0-ext1") && udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++])
++
++# CoPP DNS meter is applied to the external port priority-250 flow too.
++check ovn-nbctl meter-add dns-meter drop 10 pktps
++check ovn-nbctl copp-add copp0 dns dns-meter
++check ovn-nbctl ls-copp-add copp0 sw0
++check ovn-nbctl --wait=sb sync
++AT_CHECK([ovn-sbctl --bare --columns controller_meter find Logical_Flow priority=250 external_ids:stage-name=ls_in_dns_lookup], [0], [dnl
++dns-meter
++])
++
++# Verify in_out_port tags: set to localnet port on priority-200 localnet and
++# priority-250 external flows, and absent on priority-200 router port flows.
++check ovn-nbctl lr-add lr0
++check ovn-nbctl lrp-add lr0 lrp0 00:00:00:00:00:01 10.0.0.1/24
++check ovn-nbctl lsp-add sw0 sw0-lr0
++check ovn-nbctl lsp-set-type sw0-lr0 router
++check ovn-nbctl lsp-set-addresses sw0-lr0 router
++check ovn-nbctl lsp-set-options sw0-lr0 router-port=lrp0
++check ovn-nbctl --wait=sb sync
++AT_CHECK([ovn-sbctl --bare --columns tags find Logical_Flow priority=200 external_ids:stage-name=ls_in_dns_lookup 'match="inport == \"sw0-ln0\""'], [0], [dnl
++in_out_port=sw0-ln0
++])
++AT_CHECK([ovn-sbctl --bare --columns tags find Logical_Flow priority=200 external_ids:stage-name=ls_in_dns_lookup 'match="inport == \"sw0-lr0\""'], [0], [dnl
++
++])
++AT_CHECK([ovn-sbctl --bare --columns tags find Logical_Flow priority=250 external_ids:stage-name=ls_in_dns_lookup], [0], [dnl
++in_out_port=sw0-ln0
++])
++
++# Multiple MAC addresses on an external port each get a priority-250 flow.
++check ovn-nbctl lsp-set-addresses sw0-ext1 \
++    "00:00:00:00:00:21 10.0.0.21" "00:00:00:00:00:22 10.0.0.22"
++check ovn-nbctl --wait=sb sync
++AT_CHECK([dns_lookup_flows], [0], [dnl
++  table=??(ls_in_dns_lookup   ), priority=0    , match=(1), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=100  , match=(udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++  table=??(ls_in_dns_lookup   ), priority=200  , match=(inport == "sw0-ln0"), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=200  , match=(inport == "sw0-lr0"), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=250  , match=(inport == "sw0-ln0" && eth.src == 00:00:00:00:00:21 && is_chassis_resident("sw0-ext1") && udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++  table=??(ls_in_dns_lookup   ), priority=250  , match=(inport == "sw0-ln0" && eth.src == 00:00:00:00:00:22 && is_chassis_resident("sw0-ext1") && udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++])
++CHECK_NO_CHANGE_AFTER_RECOMPUTE
++
++# An external port using dynamic_addresses gets a priority-250 flow for its
++# allocated MAC.
++check ovn-nbctl set Logical_Switch sw0 other_config:subnet=10.0.0.0/24
++check ovn-nbctl lsp-add sw0 sw0-ext-dyn
++check ovn-nbctl lsp-set-type sw0-ext-dyn external
++check ovn-nbctl lsp-set-addresses sw0-ext-dyn dynamic
++check ovn-nbctl set Logical_Switch_Port sw0-ext-dyn ha_chassis_group=$hagrp1_uuid
++check ovn-nbctl --wait=sb sync
++dyn_mac=$(fetch_column nb:Logical_Switch_Port dynamic_addresses name=sw0-ext-dyn | awk '{print $1}')
++AT_CHECK([test -n "$dyn_mac"])
++AT_CHECK([dns_lookup_flows | grep -F "eth.src == $dyn_mac && is_chassis_resident(\"sw0-ext-dyn\")" | wc -l], [0], [1
++])
++CHECK_NO_CHANGE_AFTER_RECOMPUTE
++check ovn-nbctl lsp-del sw0-ext-dyn
++
++# Dynamic LSP type transitions cleanly add/remove priority-200 and 250 flows.
++check ovn-nbctl lsp-set-addresses sw0-ext1 "00:00:00:00:00:21 10.0.0.21"
++check ovn-nbctl lsp-set-type sw0-ext1 ""
++check ovn-nbctl --wait=sb sync
++AT_CHECK([dns_lookup_flows], [0], [dnl
++  table=??(ls_in_dns_lookup   ), priority=0    , match=(1), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=100  , match=(udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++  table=??(ls_in_dns_lookup   ), priority=200  , match=(inport == "sw0-ln0"), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=200  , match=(inport == "sw0-lr0"), action=(next;)
++])
++CHECK_NO_CHANGE_AFTER_RECOMPUTE
++
++check ovn-nbctl lsp-set-type sw0-ext1 external
++check ovn-nbctl lsp-set-type sw0-ln0 ""
++check ovn-nbctl --wait=sb sync
++AT_CHECK([dns_lookup_flows], [0], [dnl
++  table=??(ls_in_dns_lookup   ), priority=0    , match=(1), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=100  , match=(udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++  table=??(ls_in_dns_lookup   ), priority=200  , match=(inport == "sw0-lr0"), action=(next;)
++])
++CHECK_NO_CHANGE_AFTER_RECOMPUTE
++
++check ovn-nbctl lsp-set-type sw0-ln0 localnet
++check ovn-nbctl --wait=sb sync
++AT_CHECK([dns_lookup_flows], [0], [dnl
++  table=??(ls_in_dns_lookup   ), priority=0    , match=(1), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=100  , match=(udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++  table=??(ls_in_dns_lookup   ), priority=200  , match=(inport == "sw0-ln0"), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=200  , match=(inport == "sw0-lr0"), action=(next;)
++  table=??(ls_in_dns_lookup   ), priority=250  , match=(inport == "sw0-ln0" && eth.src == 00:00:00:00:00:21 && is_chassis_resident("sw0-ext1") && udp.dst == 53), action=(reg0[[4]] = dns_lookup(); next;)
++])
++CHECK_NO_CHANGE_AFTER_RECOMPUTE
++
++# Clearing the DNS records removes every lookup, skip, and external flow.
++check ovn-nbctl clear Logical_Switch sw0 dns_records
++check ovn-nbctl --wait=sb sync
++AT_CHECK([dns_lookup_flows], [0], [dnl
++  table=??(ls_in_dns_lookup   ), priority=0    , match=(1), action=(next;)
++])
++
++OVN_CLEANUP_NORTHD
++AT_CLEANUP
++])
+diff --git a/tests/ovn.at b/tests/ovn.at
+index 6dd62ece1..4839f5b6c 100644
+--- a/tests/ovn.at
++++ b/tests/ovn.at
+@@ -11915,6 +11915,208 @@ OVN_CLEANUP([hv1])
+ AT_CLEANUP
+ ])
+ 
++OVN_FOR_EACH_NORTHD([
++AT_SETUP([dns lookup : localnet and external ports])
++AT_SKIP_IF([test $HAVE_SCAPY = no])
++ovn_start
++
++check ovn-nbctl ls-add ls1
++check ovn-nbctl lsp-add ls1 ls1-vm1 \
++    -- lsp-set-addresses ls1-vm1 "00:00:00:00:00:11 10.0.0.11"
++check ovn-nbctl lsp-add ls1 ls1-dns \
++    -- lsp-set-addresses ls1-dns "00:00:00:00:00:53 10.0.0.53"
++check ovn-nbctl lsp-add ls1 ls1-ln \
++    -- lsp-set-type ls1-ln localnet \
++    -- lsp-set-addresses ls1-ln unknown \
++    -- lsp-set-options ls1-ln network_name=phys
++
++check ovn-nbctl ha-chassis-group-add hagrp1
++check ovn-nbctl ha-chassis-group-add-chassis hagrp1 hv1 30
++check ovn-nbctl ha-chassis-group-add-chassis hagrp1 hv2 20
++hagrp1_uuid=$(fetch_column nb:HA_Chassis_Group _uuid name=hagrp1)
++
++check ovn-nbctl lsp-add ls1 ls1-ext1 \
++    -- lsp-set-type ls1-ext1 external \
++    -- lsp-set-addresses ls1-ext1 "00:00:00:00:00:21 10.0.0.21 aef0::21"
++
++d=$(ovn-nbctl create DNS records={})
++check ovn-nbctl set DNS $d records:foo.ovn.org="10.0.0.42 aef0::42"
++check ovn-nbctl set Logical_Switch ls1 dns_records="$d"
++
++net_add n1
++sim_add hv1
++sim_add hv2
++
++as hv1
++ovs-vsctl add-br br-phys
++ovn_attach n1 br-phys 192.168.0.1
++ovs-vsctl set open . external-ids:ovn-bridge-mappings=phys:br-phys
++check ovs-vsctl add-port br-int hv1-vif1 -- \
++    set interface hv1-vif1 external-ids:iface-id=ls1-vm1 \
++    options:tx_pcap=hv1/vif1-tx.pcap \
++    options:rxq_pcap=hv1/vif1-rx.pcap
++check ovs-vsctl add-port br-phys hv1-phys -- \
++    set interface hv1-phys \
++    options:tx_pcap=hv1/phys-tx.pcap \
++    options:rxq_pcap=hv1/phys-rx.pcap
++
++as hv2
++ovs-vsctl add-br br-phys
++ovn_attach n1 br-phys 192.168.0.2
++ovs-vsctl set open . external-ids:ovn-bridge-mappings=phys:br-phys
++check ovs-vsctl add-port br-int hv2-dns -- \
++    set interface hv2-dns external-ids:iface-id=ls1-dns \
++    options:tx_pcap=hv2/dns-tx.pcap \
++    options:rxq_pcap=hv2/dns-rx.pcap
++check ovs-vsctl add-port br-phys hv2-phys -- \
++    set interface hv2-phys \
++    options:tx_pcap=hv2/phys-tx.pcap \
++    options:rxq_pcap=hv2/phys-rx.pcap
++
++check ovn-nbctl set Logical_Switch_Port ls1-ext1 ha_chassis_group=$hagrp1_uuid
++
++OVN_POPULATE_ARP
++wait_for_ports_up ls1-vm1 ls1-dns ls1-ext1
++check ovn-nbctl --wait=hv sync
++
++# Verify ls1-ext1 is active on hv1 (not hv2).
++hv1_uuid=$(fetch_column Chassis _uuid name=hv1)
++wait_column "$hv1_uuid" Port_Binding chassis logical_port=ls1-ext1
++
++# Prime br-phys FDB on both hypervisors so unicast frames to ls1-vm1 / ls1-dns
++# stay local to their hosting chassis instead of flooding across n1.
++as hv1 ovs-appctl netdev-dummy/receive hv1-vif1 \
++    $(fmt_pkt "Ether(dst='ff:ff:ff:ff:ff:ff', src='00:00:00:00:00:11') / \
++               ARP(op=1, psrc='10.0.0.11', pdst='10.0.0.11', \
++                   hwsrc='00:00:00:00:00:11')")
++as hv2 ovs-appctl netdev-dummy/receive hv2-dns \
++    $(fmt_pkt "Ether(dst='ff:ff:ff:ff:ff:ff', src='00:00:00:00:00:53') / \
++               ARP(op=1, psrc='10.0.0.53', pdst='10.0.0.53', \
++                   hwsrc='00:00:00:00:00:53')")
++OVS_WAIT_UNTIL([as hv1 ovs-appctl fdb/show br-phys | grep -q '00:00:00:00:00:11'])
++OVS_WAIT_UNTIL([as hv2 ovs-appctl fdb/show br-phys | grep -q '00:00:00:00:00:53'])
++
++# 1. Local VIF query on hv1 is resolved by OVN native DNS as usual.
++vif_req=$(fmt_pkt "Ether(dst='00:00:00:00:00:53', src='00:00:00:00:00:11') / \
++                   IP(dst='10.0.0.53', src='10.0.0.11') / \
++                   UDP(sport=42424, dport=53) / \
++                   DNS(rd=1, qd=DNSQR(qname='foo.ovn.org'))")
++vif_reply=$(fmt_pkt "Ether(dst='00:00:00:00:00:11', src='00:00:00:00:00:53') / \
++                     IP(dst='10.0.0.11', src='10.0.0.53') / \
++                     UDP(sport=53, dport=42424, chksum=0) / \
++                     DNS(qr=1, qd=DNSQR(qname='foo.ovn.org'), \
++                         an=DNSRR(rrname='foo.ovn.org', type='A', ttl=3600, \
++                                  rdata='10.0.0.42'))")
++echo ${vif_reply} > expected_vif
++as hv1 ovs-appctl netdev-dummy/receive hv1-vif1 ${vif_req}
++OVN_CHECK_PACKETS_REMOVE_BROADCAST([hv1/vif1-tx.pcap], [expected_vif])
++
++# 2. A DNS query arriving via localnet from a non-external host (e.g. a remote
++#    host or SNAT gateway) targeting ls1-dns on hv2 skips ls_in_dns_lookup and
++#    is delivered untouched to ls1-dns without punting to ovn-controller.
++as hv2 reset_pcap_file hv2-dns hv2/dns
++as hv2 reset_pcap_file hv2-phys hv2/phys
++ln_req=$(fmt_pkt "Ether(dst='00:00:00:00:00:53', src='00:00:00:00:00:99') / \
++                  IP(dst='10.0.0.53', src='10.0.0.99') / \
++                  UDP(sport=42425, dport=53) / \
++                  DNS(rd=1, qd=DNSQR(qname='foo.ovn.org'))")
++echo ${ln_req} > expected_dns_vif
++: > expected_empty
++as hv2 ovs-appctl netdev-dummy/receive hv2-phys ${ln_req}
++OVN_CHECK_PACKETS_REMOVE_BROADCAST([hv2/dns-tx.pcap], [expected_dns_vif])
++OVN_CHECK_PACKETS_REMOVE_BROADCAST([hv2/phys-tx.pcap], [expected_empty])
++AT_CHECK([as hv2 ovs-ofctl dump-flows br-int | grep 'tp_dst=53' | grep 'controller' | grep -v 'n_packets=0'], [1])
++
++# 3. A DNS query from external port ls1-ext1 arriving via localnet IS resolved
++#    by OVN on its active HA chassis (hv1) for both IPv4 and IPv6 and sent back
++#    out localnet, even with a to-lport drop ACL on udp.src == 53, while the
++#    standby chassis (hv2) skips DNS lookup and forwards untouched.
++as hv1 reset_pcap_file hv1-phys hv1/phys
++ext_req=$(fmt_pkt "Ether(dst='00:00:00:00:00:fe', src='00:00:00:00:00:21') / \
++                   IP(dst='10.0.0.254', src='10.0.0.21') / \
++                   UDP(sport=42426, dport=53) / \
++                   DNS(rd=1, qd=DNSQR(qname='foo.ovn.org'))")
++ext_reply=$(fmt_pkt "Ether(dst='00:00:00:00:00:21', src='00:00:00:00:00:fe') / \
++                     IP(dst='10.0.0.21', src='10.0.0.254') / \
++                     UDP(sport=53, dport=42426, chksum=0) / \
++                     DNS(qr=1, qd=DNSQR(qname='foo.ovn.org'), \
++                         an=DNSRR(rrname='foo.ovn.org', type='A', ttl=3600, \
++                                  rdata='10.0.0.42'))")
++echo ${ext_reply} > expected_ext_reply
++as hv1 ovs-appctl netdev-dummy/receive hv1-phys ${ext_req}
++OVN_CHECK_PACKETS_REMOVE_BROADCAST([hv1/phys-tx.pcap], [expected_ext_reply])
++
++# IPv6 AAAA DNS query from external port ls1-ext1 is also resolved on hv1.
++as hv1 reset_pcap_file hv1-phys hv1/phys
++ext_req_v6=$(fmt_pkt "Ether(dst='00:00:00:00:00:fe', src='00:00:00:00:00:21') / \
++                      IPv6(dst='aef0::fe', src='aef0::21') / \
++                      UDP(sport=42427, dport=53) / \
++                      DNS(rd=1, qd=DNSQR(qname='foo.ovn.org', qtype='AAAA'))")
++ext_reply_v6=$(fmt_pkt "Ether(dst='00:00:00:00:00:21', src='00:00:00:00:00:fe') / \
++                        IPv6(dst='aef0::21', src='aef0::fe') / \
++                        UDP(sport=53, dport=42427) / \
++                        DNS(qr=1, qd=DNSQR(qname='foo.ovn.org', qtype='AAAA'), \
++                            an=DNSRR(rrname='foo.ovn.org', type='AAAA', \
++                                     ttl=3600, rdata='aef0::42'))")
++echo ${ext_reply_v6} > expected_ext_reply_v6
++as hv1 ovs-appctl netdev-dummy/receive hv1-phys ${ext_req_v6}
++OVN_CHECK_PACKETS_REMOVE_BROADCAST([hv1/phys-tx.pcap], [expected_ext_reply_v6])
++
++# External port DNS reply still survives an egress to-lport drop ACL.
++check ovn-nbctl --wait=hv acl-add ls1 to-lport 1002 "udp.src == 53" drop
++as hv1 reset_pcap_file hv1-phys hv1/phys
++as hv1 ovs-appctl netdev-dummy/receive hv1-phys ${ext_req}
++OVN_CHECK_PACKETS_REMOVE_BROADCAST([hv1/phys-tx.pcap], [expected_ext_reply])
++
++# Explicitly inject a query from ls1-ext1's MAC directly on standby hv2-phys
++# targeting ls1-dns: hv2 must process and deliver it to ls1-dns untouched with
++# no duplicate reply on hv2-phys and n_packets=0 on controller flows.
++as hv2 reset_pcap_file hv2-phys hv2/phys
++as hv2 reset_pcap_file hv2-dns hv2/dns
++ext_req_to_dns=$(fmt_pkt "Ether(dst='00:00:00:00:00:53', src='00:00:00:00:00:21') / \
++                          IP(dst='10.0.0.53', src='10.0.0.21') / \
++                          UDP(sport=42428, dport=53) / \
++                          DNS(rd=1, qd=DNSQR(qname='foo.ovn.org'))")
++echo ${ext_req_to_dns} > expected_ext_to_dns
++as hv2 ovs-appctl netdev-dummy/receive hv2-phys ${ext_req_to_dns}
++OVN_CHECK_PACKETS_REMOVE_BROADCAST([hv2/dns-tx.pcap], [expected_ext_to_dns])
++OVN_CHECK_PACKETS_REMOVE_BROADCAST([hv2/phys-tx.pcap], [expected_empty])
++AT_CHECK([as hv2 ovs-ofctl dump-flows br-int | grep 'tp_dst=53' | grep 'controller' | grep -v 'n_packets=0'], [1])
++
++# 4. Failing ls1-ext1 over to hv2 moves the priority-250 DNS lookup rule from
++#    hv1 to hv2: hv2 now answers and hv1 stops answering.
++check ovn-nbctl --wait=hv ha-chassis-group-add-chassis hagrp1 hv2 40
++hv2_uuid=$(fetch_column Chassis _uuid name=hv2)
++wait_column "$hv2_uuid" Port_Binding chassis logical_port=ls1-ext1
++check ovn-nbctl --wait=hv sync
++
++AT_CHECK([as hv1 ovs-ofctl dump-flows br-int | grep 'priority=250' | grep -c 'tp_dst=53'], [1], [0
++])
++AT_CHECK([as hv2 ovs-ofctl dump-flows br-int | grep 'priority=250' | grep -c 'tp_dst=53'], [0], [2
++])
++
++as hv2 reset_pcap_file hv2-phys hv2/phys
++as hv2 ovs-appctl netdev-dummy/receive hv2-phys ${ext_req}
++OVN_CHECK_PACKETS_REMOVE_BROADCAST([hv2/phys-tx.pcap], [expected_ext_reply])
++
++# Explicitly inject a query from ls1-ext1's MAC directly on now-standby
++# hv1-phys targeting ls1-vm1: hv1 must deliver it untouched to ls1-vm1 with no
++# reply on hv1-phys.
++as hv1 reset_pcap_file hv1-phys hv1/phys
++as hv1 reset_pcap_file hv1-vif1 hv1/vif1
++ext_req_to_vm1=$(fmt_pkt "Ether(dst='00:00:00:00:00:11', src='00:00:00:00:00:21') / \
++                          IP(dst='10.0.0.11', src='10.0.0.21') / \
++                          UDP(sport=42429, dport=53) / \
++                          DNS(rd=1, qd=DNSQR(qname='foo.ovn.org'))")
++echo ${ext_req_to_vm1} > expected_ext_to_vm1
++as hv1 ovs-appctl netdev-dummy/receive hv1-phys ${ext_req_to_vm1}
++OVN_CHECK_PACKETS_REMOVE_BROADCAST([hv1/vif1-tx.pcap], [expected_ext_to_vm1])
++OVN_CHECK_PACKETS_REMOVE_BROADCAST([hv1/phys-tx.pcap], [expected_empty])
++
++OVN_CLEANUP([hv1], [hv2])
++AT_CLEANUP
++])
++
+ OVN_FOR_EACH_NORTHD([
+ AT_SETUP([4 HV, 1 LS, 1 LR, packet test with HA distributed router gateway port])
+ ovn_start
+-- 
+2.43.0
+
