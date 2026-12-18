@@ -9,3 +9,5 @@
 0009-northd-Omit-alert-for-the-SB-DNS-table.patch
 0010-pinctrl-Fix-ip_mcast_sync-waking-up-pinctrl-thread-t.patch
 0011-northd-Skip-DNS-lookup-for-localnet-port-ingress.patch
+0012-controller-Defer-until-sb-data-is-available.patch
+0013-controller-Delay-initial-flow-upload-to-OVS.patch

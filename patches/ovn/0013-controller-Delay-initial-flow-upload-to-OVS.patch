@@ -1,0 +1,196 @@
+From 14376b10f85196d2b6427a7d09b35cf6690524c0 Mon Sep 17 00:00:00 2001
+From: Aleksandr Smirnov <alekssmirnov@k2.cloud>
+Date: Fri, 18 Dec 2026 21:14:33 +0000
+Subject: [PATCH 13/13] controller: Delay initial flow upload to OVS.
+
+Delay initial flow upload to OVS until all monitored updates received.
+This is a kind of replacement of the ovn-ofctrl-wait-before-clear parameter.
+Instead of waiting a certain amount of time we will wait
+until the final monitored update comes from SB DB.
+An event we watch in the controller's main loop is current condition
+sequence number compared vs expected condition sequence number.
+If they are not equal we still have to receive updates in response
+to recent monitor condition change request. This check makes sense
+only in code that lies after update_sb_monitors() function call.
+
+Note, this update will only work if ovn-ofctrl-wait-before-clear == 0,
+i.e. you can still rely on ovn-ofctrl-wait-before-clear behavior.
+
+Signed-off-by: Aleksandr Smirnov <alekssmirnov@k2.cloud>
+Acked-by: Numan Siddique <numans@ovn.org>
+Acked-by: Dumitru Ceara <dceara@redhat.com>
+Signed-off-by: Numan Siddique <numans@ovn.org>
+(cherry picked from commit 358b1dd53dcd9dde28f47caa21ea19e755323705)
+---
+ controller/ofctrl.c         | 25 ++++++++++++++-
+ controller/ofctrl.h         |  3 +-
+ controller/ovn-controller.c |  3 +-
+ tests/ovn-controller.at     | 63 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 91 insertions(+), 3 deletions(-)
+
+diff --git a/controller/ofctrl.c b/controller/ofctrl.c
+index 2e177fc..6a01170 100644
+--- a/controller/ofctrl.c
++++ b/controller/ofctrl.c
+@@ -346,6 +346,9 @@ static uint64_t cur_cfg;
+ /* Current state. */
+ static enum ofctrl_state state;
+ 
++/* Release wait before clear stage. */
++static bool wait_before_clear_proceed = false;
++
+ /* The time (ms) to stay in the state S_WAIT_BEFORE_CLEAR. Read from
+  * external_ids: ovn-ofctrl-wait-before-clear. */
+ static unsigned int wait_before_clear_time = 0;
+@@ -442,6 +445,7 @@ run_S_NEW(void)
+     struct ofpbuf *buf = ofpraw_alloc(OFPRAW_NXT_TLV_TABLE_REQUEST,
+                                       rconn_get_version(swconn), 0);
+     xid = queue_msg(buf);
++    wait_before_clear_proceed = false;
+     state = S_TLV_TABLE_REQUESTED;
+ }
+ 
+@@ -631,6 +635,13 @@ error:
+ static void
+ run_S_WAIT_BEFORE_CLEAR(void)
+ {
++    if (wait_before_clear_time == 0) {
++        if (wait_before_clear_proceed) {
++            state = S_CLEAR_FLOWS;
++        }
++        return;
++    }
++
+     if (!wait_before_clear_time ||
+         (wait_before_clear_expire &&
+          time_msec() >= wait_before_clear_expire)) {
+@@ -2682,11 +2693,23 @@ ofctrl_put(struct ovn_desired_flow_table *lflow_table,
+            struct ovsdb_idl_index *sbrec_meter_by_name,
+            uint64_t req_cfg,
+            bool lflows_changed,
+-           bool pflows_changed)
++           bool pflows_changed,
++           bool monitor_cond_complete)
+ {
+     static bool skipped_last_time = false;
+     static uint64_t old_req_cfg = 0;
+     bool need_put = false;
++
++    if (state == S_WAIT_BEFORE_CLEAR) {
++        /* If no more monitored condition changes expected, release wait
++         * before clear stage and skip over poll wait. */
++        if (monitor_cond_complete) {
++            wait_before_clear_proceed = true;
++            poll_immediate_wake();
++        }
++        skipped_last_time = true;
++        return;
++    }
+     if (lflows_changed || pflows_changed || skipped_last_time ||
+         ofctrl_initial_clear) {
+         need_put = true;
+diff --git a/controller/ofctrl.h b/controller/ofctrl.h
+index 502c73d..145d424 100644
+--- a/controller/ofctrl.h
++++ b/controller/ofctrl.h
+@@ -61,7 +61,8 @@ void ofctrl_put(struct ovn_desired_flow_table *lflow_table,
+                 struct ovsdb_idl_index *sbrec_meter_by_name,
+                 uint64_t nb_cfg,
+                 bool lflow_changed,
+-                bool pflow_changed);
++                bool pflow_changed,
++                bool monitor_cond_complete);
+ bool ofctrl_has_backlog(void);
+ void ofctrl_wait(void);
+ void ofctrl_destroy(void);
+diff --git a/controller/ovn-controller.c b/controller/ovn-controller.c
+index 98a4845..7700cd1 100644
+--- a/controller/ovn-controller.c
++++ b/controller/ovn-controller.c
+@@ -6222,7 +6222,8 @@ main(int argc, char *argv[])
+                                    sbrec_meter_by_name,
+                                    ofctrl_seqno_get_req_cfg(),
+                                    engine_node_changed(&en_lflow_output),
+-                                   engine_node_changed(&en_pflow_output));
++                                   engine_node_changed(&en_pflow_output),
++                                   !daemon_started_recently());
+                         stopwatch_stop(OFCTRL_PUT_STOPWATCH_NAME, time_msec());
+                     }
+                     stopwatch_start(OFCTRL_SEQNO_RUN_STOPWATCH_NAME,
+diff --git a/tests/ovn-controller.at b/tests/ovn-controller.at
+index 48db733..3fa2088 100644
+--- a/tests/ovn-controller.at
++++ b/tests/ovn-controller.at
+@@ -2438,6 +2438,69 @@ AT_CHECK([ovs-ofctl dump-flows br-int | grep group -c], [0], [3
+ OVN_CLEANUP([hv1])
+ AT_CLEANUP
+ 
++OVN_FOR_EACH_NORTHD([
++AT_SETUP([ovn-controller - ofctrl delay until all monitored updates come])
++
++# Prepare testing configuration
++ovn_start
++
++net_add n1
++sim_add hv1
++as hv1
++check ovs-vsctl add-br br-phys
++ovn_attach n1 br-phys 192.168.0.1
++check ovs-vsctl -- add-port br-int hv1-vif1 -- \
++    set interface hv1-vif1 external-ids:iface-id=ls1-lp1
++
++check ovn-nbctl ls-add ls1
++
++check ovn-nbctl lsp-add ls1 ls1-lp1 \
++-- lsp-set-addresses ls1-lp1 "f0:00:00:00:00:01 10.1.2.3"
++
++check ovn-nbctl lb-add lb1 1.1.1.1 10.1.2.3 \
++-- ls-lb-add ls1 lb1
++
++check ovn-nbctl lb-add lb2 2.2.2.2 10.1.2.4 \
++-- ls-lb-add ls1 lb2
++
++check ovn-nbctl --wait=hv sync
++
++# Stop ovn-controller
++OVS_APP_EXIT_AND_WAIT([ovn-controller])
++
++# Since we test initial flow upload controller is restarted.
++# Clear log file and start controller.
++rm -f hv1/ovn-controller.log
++start_daemon ovn-controller -vfile:jsonrpc:dbg -vfile:ofctrl:dbg
++
++# Monitor log file until flow finally uploaded to OVS
++OVS_WAIT_UNTIL([grep -q 'Setting lport.*in OVS' hv1/ovn-controller.log])
++
++# Analyse log file, select records about:
++# 1. monitor_cond changes made for SB DB (message class is 'jsonrpc')
++# 2. 'clearing all flows' message which is issued after 'wait before
++#    clear' stage released (message class is 'ofctrl')
++#
++# We expect here that all monitoring condition changes should be made before
++# OVS flow cleared / uploaded.
++# For now all monitoring updates comes in three iterations: initial,
++# direct dps, indirect dps that corresponds to
++# three messages of type 1 followed by one message of type 2
++#
++# For monitor-all=true one message of type 1 followed by one message of type 2
++#
++# Then we cut off message class and take first letter
++# (j for jsonrpc and o for ofctrl)
++#
++call_seq=$(grep -E \
++ "(clearing all flows)|(monitor_cond.*South)" \
++ hv1/ovn-controller.log | cut -d "|" -f 3- | cut -b 1 | tr -d '\n')
++AT_CHECK([echo $call_seq | grep -qE "^j+o$"], [0])
++
++OVN_CLEANUP([hv1])
++AT_CLEANUP
++])
++
+ 
+ AT_SETUP([ovn-controller - check ovn-chassis-mac-mappings])
+ 
+-- 
+2.43.0
+
